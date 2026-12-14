@@ -6,7 +6,7 @@ import matplotlib.animation as anim
 import os 
 import os.path 
 from scipy.io import FortranFile
-from subprocess import call
+import subprocess
 import json 
 from typing import Optional
 import trimesh
@@ -923,24 +923,17 @@ class Model:
         self.save_to_json(jsonfile = jsonfile)
         
         # Run it
-        if num_threads > 1:
-            env = os.environ.copy() 
-            env['OMP_NUM_THREADS'] = str(num_threads)
-            call([
-                    'seidartfdtd', 
-                    jsonfile, 
-                    f'seismic={str(self.is_seismic).lower()}',
-                    f'density_method={str(self.density_method).lower()}'
-                ],
-                env=env 
-            )
-        else:
-            call([
-                'seidartfdtd', 
-                jsonfile, 
+        subprocess.run(
+            [
+                'seidartfdtd',
+                jsonfile,
                 f'seismic={str(self.is_seismic).lower()}',
-                f'density_method={str(self.density_method).lower()}'
-            ])
+                f'density_method={str(self.density_method).lower()}',
+            ],
+            env=env if num_threads > 1 else None,
+            check=True,
+        )
+        
     
     # --------------------------------------------------------------------------
     def plotsource(self):

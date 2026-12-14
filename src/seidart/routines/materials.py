@@ -4,6 +4,7 @@ from typing import Union, Tuple
 from numpy.typing import NDArray
 from scipy.interpolate import interp1d
 
+from __future__ import annotations
 
 __all__ = [
     'vrh2',
@@ -2619,16 +2620,12 @@ def viscosity_water(
 
 # -----------------------------------------------------------------------------
 def biot_material(
-        Cmineral: NDArray[6, 6], porosity: float, temperature: float, 
+        Cmineral: NDArray[np.float64], porosity: float, temperature: float, 
         Keff: float, eulerangles = None,
-        )
-    -> Tuple[
-        NDArray[np.float], 
-        NDArray[np.float], 
-        NDArray[np.float], 
-        NDArray[np.float], 
-        float, 
-    ]:
+        ) -> Tuple[ 
+            NDArray[np.float64], NDArray[np.float64], 
+            NDArray[np.float64], NDArray[np.float64], 
+            float ]:
     """
     Compute the Biot poroelastic material properties from mineral stiffness,
     porosity, and the the effective bulk modulus of the fluid.
@@ -2682,12 +2679,11 @@ def biot_material(
 
 # -----------------------------------------------------------------------------
 def biot_tensors(
-            Cmineral: NDArray[6, 6],
-            Cdry: NDArray[6, 6],
+            Cmineral: NDArray[np.float64],
+            Cdry: NDArray[np.float64],
             Keff: float,
             porosity: float,
-    )
-    -> Tuple[NDArray[6, 6], NDArray[6, 6], float]:
+    ) -> Tuple[NDArray[np.float64], NDArray[np.float64], float]:
     """
     Compute anisotropic Biot coefficients and undrained stiffness.
 
@@ -2736,10 +2732,8 @@ def biot_tensors(
 
 # -----------------------------------------------------------------------------
 def mass_matrix_tensor(
-        rho_s: float,
-        rho_f: float,
-        porosity: float,
-        tau: NDArray[np.floating] | None = None,
+        rho_s: float, rho_f: float,
+        porosity: float, tau: NDArray[np.floating] | None = None,
     ) -> Tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]:
     """
     Compute Biot-type mass (inertial) coupling tensors for a porous medium.
