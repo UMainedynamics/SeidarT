@@ -22,7 +22,25 @@ __all__ = [
 ]
 
 # ------------------------------------------------------------------------------
-def generate_template(nmats, dim=2, **kwargs):
+SOLVERS = ('pseudospectral', 'sgfdtd', 'imex')
+DEFAULT_SOLVER = 'pseudospectral'
+SUFFIX6 = ['x', 'y', 'z', 'yz', 'xz', 'xy']
+
+# ------------------------------------------------------------------------------
+def imex_blocks(nmats):
+    """Extra per-material inputs that only the Biot IMEX solver reads."""
+    return {
+        "Tortuosity": [dict(id=i, **{f"tau_{s}": 0.0 for s in SUFFIX6})
+                       for i in range(nmats)],
+        "Drag": [dict(id=i, **{f"drag_{s}": 0.0 for s in SUFFIX6})
+                 for i in range(nmats)],
+        "Poroelastic": [dict(id=i, density_solid=None,      # None -> derived from rho, porosity
+                             density_fluid=1000.0,
+                             bulk_modulus_fluid=2.2e9) for i in range(nmats)],
+    }
+
+# ------------------------------------------------------------------------------
+def generate_template(nmats, dim=2, solver=DEFAULT_SOLVER, **kwargs):
     """
     Generate a JSON-serialisable project-file template.
 
@@ -33,10 +51,13 @@ def generate_template(nmats, dim=2, **kwargs):
     :param kwargs: Optional key=value overrides applied after the template is
         built. Keys use underscore notation (e.g. ``Domain_nx=200``).
     """
+    if solver not in SOLVERS:
+        raise ValueError(f"Solver '{solver}' is not supported. Choose from {SOLVERS}.")
+    
     template = {
         "Domain": {
             "dim": dim,
-            "numerical_model": "sgfdtd",
+            "numerical_model": solver,
             "nx": None,
             "ny": 1,
             "nz": None,
@@ -94,29 +115,6 @@ def generate_template(nmats, dim=2, **kwargs):
                     "gamma_yz": 0.0,
                     "gamma_xz": 0.0,
                     "gamma_xy": 0.0,
-                    "reference_frequency": 1.0
-                } for i in range(nmats)
-            ],
-            "Tortuosity": [
-                {
-                    "id": i,
-                    "tau_x": 0.0,
-                    "tau_y": 0.0,
-                    "tau_z": 0.0,
-                    "tau_yz": 0.0,
-                    "tau_xz": 0.0,
-                    "tau_xy": 0.0,
-                } for i in range(nmats)
-            ],
-            "Drag": [
-                {
-                    "id": i,
-                    "b_xx": 0.0,
-                    "b_yy": 0.0,
-                    "b_zz": 0.0,
-                    "b_yz": 0.0,
-                    "b_xz": 0.0,
-                    "b_xy": 0.0,
                     "reference_frequency": 1.0
                 } for i in range(nmats)
             ],
@@ -200,6 +198,9 @@ def generate_template(nmats, dim=2, **kwargs):
             ]
         }
     }
+
+    if solver == 'imex':
+        template["Seismic"].update(imex_blocks(nmats))
     
     # Apply updates from **kwargs
     for kwarg_key, value in kwargs.items():
@@ -457,7 +458,7 @@ def svg2materials(svg_filename: str) -> Tuple[List[str], Dict[str, str]]:
     return unique_colors_list, rgb_mapping
 
 # ------------------------------------------------------------------------------
-def build_svg(image_file: str, outputjson: str) -> None:
+def build_svg(image_file: str, outputjson: str, solver: str=DEFAULT_SOLVER) -> None:
     """
     Generates a project file (.json) based on an input SVG file instead of a PNG.
     The domain structure is driven by explicit mathematical vector definitions.
@@ -467,7 +468,7 @@ def build_svg(image_file: str, outputjson: str) -> None:
     nmats = len(unique_hex_colors)
     
     # Base initialization
-    template = generate_template(nmats)
+    template = generate_template(nmats, solver=solver)
     
     # Map physical parameters matching your key tuple design rules
     updates = {}
@@ -513,6 +514,7 @@ def prjbuild(
         image_file: str=None,
         svg_file: str=None, 
         outputjson: str=None,
+        solver=args.solver,
     ) -> None:
     """
     Generates a project file (.json) based on an input image file. This file
@@ -533,7 +535,7 @@ def prjbuild(
         
         nx, nz = im.shape
         nmats = len(material_id)
-        template = generate_template(nmats, Domain_nx = nx, Domain_nz = nz)
+        template = generate_template(nmats, Domain_nx = nx, Domain_nz = nz, solver=solver)
             
             # -------------------------------------------------------------------------
         updates = {}
@@ -547,12 +549,10 @@ def prjbuild(
             json.dump(updated_template, f, indent=4)
         
     elif svg_file:
-        updated_template = build_svg(svg_file, outputjson)
+        updated_template = build_svg(svg_file, outputjson, solver=solver)
     else:
         raise ValueError("Either an image file or an SVG file must be provided.")
     # -------------------------------------------------------------------------
-    
-    
     
 
 def buildwizard(jsonfile):
@@ -599,6 +599,15 @@ def main():
         help = """Name of output file path with extension .json and excluding
         the full path directory."""
     )
+
+    g = parser.add_mutually_exclusive_group()
+    g.add_argument('-m', '--solver', choices=SOLVERS,
+                help='numerical solver (default: pseudospectral)')
+    g.add_argument('--sgfdtd', dest='solver', action='store_const', const='sgfdtd',
+                help='staggered-grid CPML FDTD')
+    g.add_argument('--imex', dest='solver', action='store_const', const='imex',
+                help='Biot poroelastic IMEX pseudospectral (adds tortuosity, drag, poroelastic blocks)')
+    parser.set_defaults(solver=DEFAULT_SOLVER)
     
     # Get the arguments
     args = parser.parse_args()

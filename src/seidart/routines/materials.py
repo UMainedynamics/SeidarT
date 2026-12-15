@@ -1576,6 +1576,20 @@ def bulk_modulus_water(T: float) -> Tuple[float, NDArray[np.floating]]:
     
     return K, C
 
+def fluid_bulk_modulus(temperature, lwc_percent, mixing='wood', brie_exponent=3.0):
+    """
+    Effective bulk modulus (Pa) of the pore fluid, a mix of water and air.
+
+    mixing='wood' : 1/Kf = Sw/Kw + (1-Sw)/Ka   (uniform mixing, Reuss bound)
+    mixing='brie' : Kf = (Kw - Ka) * Sw**e + Ka (patchy saturation, stiffer at partial Sw)
+    """
+    Sw = np.clip(lwc_percent / 100.0, 0.0, 1.0)      # fraction of pore space holding water
+    Kw = float(np.ravel(bulk_modulus_water(temperature)[0])[0])
+    Ka = float(np.ravel(bulk_modulus_air(temperature)[0])[0])
+    if mixing == 'brie':
+        return (Kw - Ka) * Sw**brie_exponent + Ka
+    return 1.0 / (Sw / Kw + (1.0 - Sw) / Ka)
+
 # -----------------------------------------------------------------------------
 def bulk_modulus_air(T, P=101325):
     """

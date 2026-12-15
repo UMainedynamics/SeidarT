@@ -10,6 +10,7 @@ import subprocess
 import json 
 from typing import Optional
 import trimesh
+import re 
 
 import seidart.routines.materials as mf
 from seidart.routines import sourcefunction
@@ -23,6 +24,11 @@ __all__ = [
     'Model',
     'AnimatedGif'
 ]
+
+# -------------------------------------------------------------------------------
+
+_PORO = r'^(density_solid|density_fluid|porosity|liquid_water_content|bulk_modulus_fluid)$'
+
 
 # ------------------------------------------------------------------------------
 class Domain:
@@ -68,6 +74,7 @@ class Domain:
         self.write = None
         self.image_file = None
         self.exit_status = 1
+        self.numerical_model = 'pseudospectral'
 
         # Flag to specify whether the all inputs are fulfilled
         self.seismic_model = False
@@ -420,6 +427,8 @@ class Model:
         :type append_to_json: bool
         """
         global clight
+
+        solver = getattr(domain, 'numerical_model', 'pseudospectral')
         
         # Save any environment variables that we need for the Fortran code 
         self.ky_from_angle() 
@@ -438,39 +447,16 @@ class Model:
             self.CFL = np.min([self.CFL, 1/np.sqrt(3)])
         
         # Make sure all of the initial conditions are input 
-        if self.initialcondition_x  is None:
-            if domain.dim == 2.5:
-                self.initialcondition_x = np.zeros([
-                    domain.nx+2*domain.cpml, 
-                    domain.ny+2*domain.cpml, 
-                    domain.nz+2*domain.cpml
-                ])
-            else:
-                self.initialcondition_x = np.zeros([
-                    domain.nx+2*domain.cpml, domain.nz+2*domain.cpml
-                ])
-        if self.initialcondition_z  is None:
-            if domain.dim == 2.5:
-                self.initialcondition_z = np.zeros([
-                    domain.nx+2*domain.cpml, 
-                    domain.ny+2*domain.cpml, 
-                    domain.nz+2*domain.cpml
-                ])
-            else:
-                self.initialcondition_z = np.zeros([
-                    domain.nx+2*domain.cpml, domain.nz+2*domain.cpml
-                ])
-        if self.initialcondition_y  is None:
-            if domain.dim == 2.5:
-                self.initialcondition_y = np.zeros([
-                    domain.nx+2*domain.cpml, 
-                    domain.ny+2*domain.cpml, 
-                    domain.nz+2*domain.cpml
-                ])
-            else:
-                self.initialcondition_y = np.zeros([
-                    domain.nx+2*domain.cpml, domain.nz+2*domain.cpml
-                ])
+        for name in ('initial_condition_x', 'initial_condition_y', 'initial_condition_z'):
+            if getattr(self, name) is None:
+                if domain.dim == 2.5:
+                    shape = (domain.nx + 2*domain.cpml,
+                             domain.ny + 2*domain.cpml,
+                             domain.nz + 2*domain.cpml)
+                else:
+                    shape = (domain.nx + 2*domain.cpml,
+                             domain.nz + 2*domain.cpml)
+                setattr(self, name, np.zeros(shape))
         
         # ----------------------
         if self.exit_status == 0 and recompute_tensors:
@@ -527,16 +513,12 @@ class Model:
         
         direction = ['x', 'y', 'z']
         # Compute CPML
-        if getattr(self, 'numerical_method', 'fdtd') != 'dg':
+        if solver == 'sgfdtd':
             print('Computing CPML boundary values and writing outputs to Fortran files.')
-            for d in direction:
-                __ = cpmlcompute(
-                    self, domain, 
-                    velocity_scaling_factor = self.velocity_scaling_factor, 
-                )
-                __ = cpmlcompute(self, domain, half = True,
-                    velocity_scaling_factor = self.velocity_scaling_factor, 
-                )
+            cpml_compute(self, domain,
+                        velocity_scaling_factor=self.velocity_scaling_factor)
+            cpml_compute(self, domain, half=True,
+                        velocity_scaling_factor=self.velocity_scaling_factor)
         
         # ----------------------
         # Write out the tensor components to file
@@ -553,17 +535,71 @@ class Model:
             
             # Write out the arrays of tensor coefficients
             if self.is_seismic:
-                self.tensor2dat(self.stiffness_coefficients, domain)
-                # gamma/attenuation coefficients need to be scaled by the 
-                # dominant frequency of the source
-                self.atten2dat(self.attenuation_coefficients * self.f0, domain, self.gamma_max)
+                if solver == 'imex':
+                    pc = self.poroelastic_coefficients
+                    connected = self.set_fluid_properties(material)
+
+                    phi = np.asarray(material.porosity, dtype=float) / 100.0      # percent -> fraction
+                    lwc = np.asarray(material.lwc,      dtype=float) / 100.0
+                    phi_biot = np.where(connected, phi, 0.0)                      # unconnected pores: no Biot coupling
+
+                    pc['porosity'] = phi_biot
+                    pc['liquid_water_content'] = np.where(connected, lwc, 0.0)
+
+                    rho_b   = self.stiffness_coefficients['rho'].to_numpy(dtype=float)
+                    rho_f   = pc['density_fluid'].to_numpy(dtype=float)
+                    derived = (rho_b - phi_biot * rho_f) / (1.0 - phi_biot)
+                    pc['density_solid'] = pd.to_numeric(pc['density_solid']).fillna(
+                        pd.Series(derived, index=pc.index))
             else:
-                self.tensor2dat(self.permittivity_coefficients, domain) 
+                self.tensor2dat(self.permittivity_coefficients, domain)
                 self.tensor2dat(self.conductivity_coefficients, domain)
         else:
             print('Tensor components have already been written to .dat files.')
-            return
+        
+        return
+
+    def set_fluid_properties(self, material):
+        """
+        Fill poroelastic_coefficients['bulk_modulus_fluid'] and decide, per material,
+        whether the pores are connected (Biot) or the material stays an effective solid.
+        """
+        pc  = self.poroelastic_coefficients
+        phi = np.asarray(material.porosity, dtype=float) / 100.0
+        lwc = np.asarray(material.lwc,      dtype=float)            # percent
+        T   = np.asarray(material.temp,     dtype=float)
+        tau = self.tortuosity_coefficients.filter(regex=r'^tau_').to_numpy(dtype=float)
+
+        has_tau = np.nan_to_num(tau, nan=0.0).max(axis=1) > 0.0     # 0.0 in the template means "unset"
+        connected = (phi > 0.0) & np.isfinite(lwc) & has_tau
+        if np.any(tau[connected] < 1.0):
+            print('Warning: tortuosity below 1 is not physical for at least one connected material.')
+
+        Kf = np.empty(len(pc))
+        for i in range(len(pc)):
+            Kf[i] = fluid_bulk_modulus(T[i], lwc[i]) if connected[i] \
+                    else float(np.ravel(mf.bulk_modulus_water(T[i])[0])[0])   # inert placeholder
+        pc['bulk_modulus_fluid'] = Kf
+        self.biot_connected = connected
+        return connected
     
+    # --------------------------------------------------------------------------
+    def write_material_files(self, domain):
+        solver = getattr(domain, 'numerical_model', 'pseudospectral')
+        if solver == 'sgfdtd':
+            self.tensor2dat(self.stiffness_coefficients, domain)
+            self.atten2dat(self.attenuation_coefficients, domain, self.gamma_max)
+            return
+        self.fields2dat(self.stiffness_coefficients, domain, r'^c\d\d$')
+        self.fields2dat(self.stiffness_coefficients, domain, r'^rho$', {'rho': 'density'})
+        self.atten2dat(self.attenuation_coefficients, domain, self.gamma_max)
+        if solver == 'imex':
+            self.fields2dat(self.tortuosity_coefficients, domain, r'^tau_')
+            self.fields2dat(self.drag_coefficients, domain, r'^drag_')
+            self.fields2dat(self.poroelastic_coefficients, domain, _PORO)
+        return solver
+
+    # --------------------------------------------------------------------------
     def writemask(self, material: Material, domain: Domain):
         """
         Write a binary geometry mask to ``geometry_mask.dat``. Cells that
@@ -622,151 +658,181 @@ class Model:
             f.close()
             self.geometry_mask = ext
         return 
-        
+    # -------------------------------------------------------------------------- 
     def tensor2dat(self, tensor, domain):
+        return self.fields2dat(tensor, domain)
+
+    def atten2dat(self, tensor, domain, etamax=None):
+        return self.fields2dat(tensor, domain, r'^gamma_', etamax=etamax)
+
+    # Legacy methods for writing tensor and attenuation coefficients to Fortran binary files.
+    # def tensor2dat(self, tensor, domain):
+    #     """
+    #     Write per-material tensor coefficients to individual Fortran binary
+    #     ``.dat`` files, extended into the CPML ghost-cell region by repeating
+    #     the outermost interior value on every face.
+
+    #     Supports 2 / 2.5D (geometry shape ``(nx, nz)``) and true 3D (geometry
+    #     shape ``(nx, ny, nz)``).
+    #     """
+    #     cpml = int(domain.cpml)
+    #     columns = tensor.columns
+
+    #     for col in columns:
+    #         fn = col + '.dat'
+    #         vals = tensor[col].values   # shape (nmats,)
+
+    #         if domain.dim == 3.0:
+    #             # --- vectorised material lookup ---
+    #             coef_array = vals[domain.geometry]   # (nx, ny, nz)
+
+    #             nx, ny, nz = domain.nx, domain.ny, domain.nz
+    #             extended_array = np.zeros([
+    #                 nx + 2*cpml,
+    #                 ny + 2*cpml,
+    #                 nz + 2*cpml
+    #             ])
+
+    #             # Fill interior
+    #             extended_array[
+    #                 cpml:nx+cpml,
+    #                 cpml:ny+cpml,
+    #                 cpml:nz+cpml
+    #             ] = coef_array
+
+    #             # Extend into x-CPML faces (broadcast over the y-z plane)
+    #             extended_array[:cpml, :, :]       = extended_array[[cpml], :, :]
+    #             extended_array[nx+cpml:, :, :]    = extended_array[[nx+cpml-1], :, :]
+    #             # Extend into y-CPML faces (broadcast over the x-z plane)
+    #             extended_array[:, :cpml, :]       = extended_array[:, [cpml], :]
+    #             extended_array[:, ny+cpml:, :]    = extended_array[:, [ny+cpml-1], :]
+    #             # Extend into z-CPML faces (broadcast over the x-y plane)
+    #             extended_array[:, :, :cpml]       = extended_array[:, :, [cpml]]
+    #             extended_array[:, :, nz+cpml:]    = extended_array[:, :, [nz+cpml-1]]
+
+    #             f = FortranFile(fn, 'w')
+    #             f.write_record(np.asfortranarray(extended_array).astype(np.float64))
+    #             f.close()
+
+    #         else:
+    #             # 2 / 2.5D path
+    #             coef_array = vals[domain.geometry]   # (nx, nz)
+    #             nx, nz = domain.nx, domain.nz
+    #             extended_array = np.zeros([
+    #                 nx + 2*cpml,
+    #                 nz + 2*cpml
+    #             ])
+
+    #             extended_array[
+    #                 cpml:nx+cpml,
+    #                 cpml:nz+cpml
+    #             ] = coef_array
+
+    #             # Extend into x-CPML faces
+    #             extended_array[:cpml, :]    = extended_array[[cpml], :]
+    #             extended_array[nx+cpml:, :] = extended_array[[nx+cpml-1], :]
+    #             # Extend into z-CPML faces
+    #             extended_array[:, :cpml]    = extended_array[:, [cpml]]
+    #             extended_array[:, nz+cpml:] = extended_array[:, [nz+cpml-1]]
+
+    #             f = FortranFile(fn, 'w')
+    #             f.write_record(extended_array.T)
+    #             f.close()
+    
+    # def atten2dat(self, tensor, domain, eta_max = None):
+    #     """
+    #     Write per-material attenuation (gamma) coefficients to Fortran binary
+    #     ``.dat`` files, extended into the CPML ghost-cell region.
+
+    #     The last column of *tensor* is the reference frequency and is skipped
+    #     (it is not written as a spatial field).
+
+    #     Supports 2 / 2.5D and true 3D domains.
+    #     """
+    #     cpml = int(domain.cpml)
+    #     columns = tensor.columns
+    #     vals_all = {col: tensor[col].values for col in columns[:-1]}
+
+    #     for col in columns[:-1]:
+    #         fn = col + '.dat'
+    #         vals = vals_all[col]
+
+    #         if domain.dim == 3.0:
+    #             nx, ny, nz = domain.nx, domain.ny, domain.nz
+    #             coef_array = vals[domain.geometry]   # (nx, ny, nz)
+    #             extended_array = np.zeros([
+    #                 nx + 2*cpml,
+    #                 ny + 2*cpml,
+    #                 nz + 2*cpml
+    #             ])
+
+    #             extended_array[
+    #                 cpml:nx+cpml,
+    #                 cpml:ny+cpml,
+    #                 cpml:nz+cpml
+    #             ] = coef_array
+
+    #             # Extend into x-CPML faces
+    #             extended_array[:cpml, :, :]    = extended_array[[cpml], :, :]
+    #             extended_array[nx+cpml:, :, :] = extended_array[[nx+cpml-1], :, :]
+    #             # Extend into y-CPML faces
+    #             extended_array[:, :cpml, :]    = extended_array[:, [cpml], :]
+    #             extended_array[:, ny+cpml:, :] = extended_array[:, [ny+cpml-1], :]
+    #             # Extend into z-CPML faces
+    #             extended_array[:, :, :cpml]    = extended_array[:, :, [cpml]]
+    #             extended_array[:, :, nz+cpml:] = extended_array[:, :, [nz+cpml-1]]
+
+    #             f = FortranFile(fn, 'w')
+    #             f.write_record(np.asfortranarray(extended_array).astype(np.float64))
+    #             f.close()
+
+    #         else:
+    #             nx, nz = domain.nx, domain.nz
+    #             coef_array = vals[domain.geometry]   # (nx, nz)
+    #             extended_array = np.zeros([nx + 2*cpml, nz + 2*cpml])
+
+    #             extended_array[
+    #                 cpml:nx+cpml,
+    #                 cpml:nz+cpml
+    #             ] = coef_array
+
+    #             extended_array[:cpml, :]    = extended_array[[cpml], :]
+    #             extended_array[nx+cpml:, :] = extended_array[[nx+cpml-1], :]
+    #             extended_array[:, :cpml]    = extended_array[:, [cpml]]
+    #             extended_array[:, nz+cpml:] = extended_array[:, [nz+cpml-1]]
+
+    #             if eta_max:
+    #                 extended_array = sponge_boundary(domain, self.gamma_max, extended_array)
+
+    #             f = FortranFile(fn, 'w')
+    #             f.write_record(extended_array.T)
+    #             f.close()
+
+    #     return extended_array
+
+    # --------------------------------------------------------------------------
+    def fields2dat(self, table, domain, pattern=None, rename = None, etamax = None):
         """
-        Write per-material tensor coefficients to individual Fortran binary
-        ``.dat`` files, extended into the CPML ghost-cell region by repeating
-        the outermost interior value on every face.
-
-        Supports 2 / 2.5D (geometry shape ``(nx, nz)``) and true 3D (geometry
-        shape ``(nx, ny, nz)``).
+        Write per-material columns of `table` as node-wise Fortran .dat files.
+        pattern : regex selecting columns (None = all columns)
+        rename  : {column: filename_stem} for names the Fortran expects
+        etamax  : if set (2D only), apply the polynomial sponge taper
         """
-        cpml = int(domain.cpml)
-        columns = tensor.columns
-
-        for col in columns:
-            fn = col + '.dat'
-            vals = tensor[col].values   # shape (nmats,)
-
-            if domain.dim == 3.0:
-                # --- vectorised material lookup ---
-                coef_array = vals[domain.geometry]   # (nx, ny, nz)
-
-                nx, ny, nz = domain.nx, domain.ny, domain.nz
-                extended_array = np.zeros([
-                    nx + 2*cpml,
-                    ny + 2*cpml,
-                    nz + 2*cpml
-                ])
-
-                # Fill interior
-                extended_array[
-                    cpml:nx+cpml,
-                    cpml:ny+cpml,
-                    cpml:nz+cpml
-                ] = coef_array
-
-                # Extend into x-CPML faces (broadcast over the y-z plane)
-                extended_array[:cpml, :, :]       = extended_array[[cpml], :, :]
-                extended_array[nx+cpml:, :, :]    = extended_array[[nx+cpml-1], :, :]
-                # Extend into y-CPML faces (broadcast over the x-z plane)
-                extended_array[:, :cpml, :]       = extended_array[:, [cpml], :]
-                extended_array[:, ny+cpml:, :]    = extended_array[:, [ny+cpml-1], :]
-                # Extend into z-CPML faces (broadcast over the x-y plane)
-                extended_array[:, :, :cpml]       = extended_array[:, :, [cpml]]
-                extended_array[:, :, nz+cpml:]    = extended_array[:, :, [nz+cpml-1]]
-
-                f = FortranFile(fn, 'w')
-                f.write_record(np.asfortranarray(extended_array).astype(np.float64))
-                f.close()
-
-            else:
-                # 2 / 2.5D path
-                coef_array = vals[domain.geometry]   # (nx, nz)
-                nx, nz = domain.nx, domain.nz
-                extended_array = np.zeros([
-                    nx + 2*cpml,
-                    nz + 2*cpml
-                ])
-
-                extended_array[
-                    cpml:nx+cpml,
-                    cpml:nz+cpml
-                ] = coef_array
-
-                # Extend into x-CPML faces
-                extended_array[:cpml, :]    = extended_array[[cpml], :]
-                extended_array[nx+cpml:, :] = extended_array[[nx+cpml-1], :]
-                # Extend into z-CPML faces
-                extended_array[:, :cpml]    = extended_array[:, [cpml]]
-                extended_array[:, nz+cpml:] = extended_array[:, [nz+cpml-1]]
-
-                f = FortranFile(fn, 'w')
-                f.write_record(extended_array.T)
-                f.close()
-        
-    def atten2dat(self, tensor, domain, eta_max = None):
-        """
-        Write per-material attenuation (gamma) coefficients to Fortran binary
-        ``.dat`` files, extended into the CPML ghost-cell region.
-
-        The last column of *tensor* is the reference frequency and is skipped
-        (it is not written as a spatial field).
-
-        Supports 2 / 2.5D and true 3D domains.
-        """
-        cpml = int(domain.cpml)
-        columns = tensor.columns
-        vals_all = {col: tensor[col].values for col in columns[:-1]}
-
-        for col in columns[:-1]:
-            fn = col + '.dat'
-            vals = vals_all[col]
-
-            if domain.dim == 3.0:
-                nx, ny, nz = domain.nx, domain.ny, domain.nz
-                coef_array = vals[domain.geometry]   # (nx, ny, nz)
-                extended_array = np.zeros([
-                    nx + 2*cpml,
-                    ny + 2*cpml,
-                    nz + 2*cpml
-                ])
-
-                extended_array[
-                    cpml:nx+cpml,
-                    cpml:ny+cpml,
-                    cpml:nz+cpml
-                ] = coef_array
-
-                # Extend into x-CPML faces
-                extended_array[:cpml, :, :]    = extended_array[[cpml], :, :]
-                extended_array[nx+cpml:, :, :] = extended_array[[nx+cpml-1], :, :]
-                # Extend into y-CPML faces
-                extended_array[:, :cpml, :]    = extended_array[:, [cpml], :]
-                extended_array[:, ny+cpml:, :] = extended_array[:, [ny+cpml-1], :]
-                # Extend into z-CPML faces
-                extended_array[:, :, :cpml]    = extended_array[:, :, [cpml]]
-                extended_array[:, :, nz+cpml:] = extended_array[:, :, [nz+cpml-1]]
-
-                f = FortranFile(fn, 'w')
-                f.write_record(np.asfortranarray(extended_array).astype(np.float64))
-                f.close()
-
-            else:
-                nx, nz = domain.nx, domain.nz
-                coef_array = vals[domain.geometry]   # (nx, nz)
-                extended_array = np.zeros([nx + 2*cpml, nz + 2*cpml])
-
-                extended_array[
-                    cpml:nx+cpml,
-                    cpml:nz+cpml
-                ] = coef_array
-
-                extended_array[:cpml, :]    = extended_array[[cpml], :]
-                extended_array[nx+cpml:, :] = extended_array[[nx+cpml-1], :]
-                extended_array[:, :cpml]    = extended_array[:, [cpml]]
-                extended_array[:, nz+cpml:] = extended_array[:, [nz+cpml-1]]
-
-                if eta_max:
-                    extended_array = sponge_boundary(domain, self.gamma_max, extended_array)
-
-                f = FortranFile(fn, 'w')
-                f.write_record(extended_array.T)
-                f.close()
-
-        return extended_array
-
+        cpml, rename = int(domain.cpml), rename or {}
+        written = []
+        for col in table.columns:
+            if pattern and not re.match(pattern, col):
+                continue
+            vals = table[col].to_numpy(dtype=np.float64)           # (nmats,)
+            ext = np.pad(vals[domain.geometry], cpml, mode='edge')  # nodes + CPML ghost cells
+            if etamax and float(domain.dim) != 3.0:
+                ext = spongeboundary(domain, etamax, ext)           # your existing sponge_boundary
+            fn = f'{rename.get(col, col)}.dat'
+            with FortranFile(fn, 'w') as f:
+                f.write_record(np.ascontiguousarray(ext.T))        # Fortran column-major, real64
+            written.append(fn)
+        return written
+    
     # --------------------------------------------------------------------------
     def add_noise(self, domain, scalar_amplitude: float = 1e0):
         """

@@ -414,6 +414,7 @@ def loadproject(
     domain.NPA = data['Domain']['NPA']
     domain.Rcoef = data['Domain']['Rcoef']
     domain.imfile = data['Domain']['image_file']
+    domain.numerical_model = data['Domain'].get('numerical_model', 'pseudospectral')
     # (
     #     domain.dim, domain.nx, domain.ny, domain.nz, 
     #     domain.dx, domain.dy, domain.dz, domain.cpml, 
@@ -454,6 +455,13 @@ def loadproject(
     seismic.source_amplitude = data['Seismic']['Source']['amplitude']
     seismic.source_wavelet = data['Seismic']['Source']['source_wavelet']
     seismic.source_type = data['Seismic']['Source']['source_type']
+
+    # Implicit-Explicit method only
+    if domain.numerical_model == 'imex':
+        seis = data['Seismic']
+        seismic.tortuosity_coefficients  = pd.DataFrame(seis['Tortuosity']).drop(columns='id')
+        seismic.drag_coefficients        = pd.DataFrame(seis['Drag']).drop(columns=['id', 'reference_frequency'])
+        seismic.poroelastic_coefficients = pd.DataFrame(seis['Poroelastic']).drop(columns='id')
     
     electromag.dt = data['Electromagnetic']['Source']['dt']
     electromag.time_steps = data['Electromagnetic']['Source']['time_steps'] 
